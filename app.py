@@ -22,7 +22,8 @@ except ImportError:  # pragma: no cover - fallback khi chưa cài python-dotenv
     def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
         return False
 
-from database import TKBDatabase, WeekRecord
+from database import ADJ_TYPE_LABELS, TKBDatabase, WeekRecord
+from docx_sub_parser import DocxSubParseError, parse_substitution_docx_bytes
 from excel_export import build_weekly_excel_bytes
 from gas_client import (
     GASSyncError,
@@ -681,6 +682,500 @@ def _render_upload_tab(db: TKBDatabase, active_week: WeekRecord) -> None:
                 st.rerun()
 
 
+def _get_all_teacher_choices(db: TKBDatabase, week_number: int) -> list[str]:
+    """Lấy danh sách toàn bộ giáo viên theo thứ tự TKB để chọn trong dropdown Dạy thay."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for c in db.get_teacher_catalog():
+        tn = c["teacher_name"]
+        if tn not in seen:
+            seen.add(tn)
+            names.append(tn)
+    for sr in db.get_source_slots(week_number):
+        for s in sr.slots:
+            if s.teacher_name not in seen:
+                seen.add(s.teacher_name)
+                names.append(s.teacher_name)
+    return names
+
+
+def _render_adjustments_tab(db: TKBDatabase, active_week: WeekRecord) -> None:
+    st.subheader(f"🔄 Dạy thay & Điều chỉnh giờ — {active_week.week_header}")
+    st.caption(
+        "Các phiếu dạy thay / điều chỉnh được lưu độc lập với file `.TKB` gốc "
+        "(nạp đè lại file `.TKB` trong tuần không làm mất phiếu dạy thay), "
+        "tự động cộng/trừ vào tổng tiết tuần, ghi rõ trong Ghi chú ô (`setNote`) và sheet `Theo dõi dạy thay`."
+    )
+
+    if "last_adj_notice" in st.session_state:
+        st.success(st.session_state.pop("last_adj_notice"))
+
+    teacher_choices = _get_all_teacher_choices(db, active_week.week_number)
+    if not teacher_choices:
+        st.info(
+            "Chưa có danh mục giáo viên. Vui lòng nạp ít nhất 1 file `.TKB` ở tab "
+            "**📂 Nạp file .TKB & Mảnh nguồn** trước."
+        )
+        return
+
+    mode = st.radio(
+        "Chọn cách nhập thông tin dạy thay / điều chỉnh",
+        options=["✍️ Nhập trực tiếp trên web", "📄 Tải file Word phân công dạy thay (.docx)"],
+        horizontal=True,
+        key=f"adj_input_mode_{active_week.week_number}",
+    )
+
+    if mode == "✍️ Nhập trực tiếp trên web":
+        with st.container(border=True):
+            adj_type = st.radio(
+                "Loại điều chỉnh",
+                options=["substitute", "deduct_only", "add_only"],
+                format_func=lambda k: {
+                    "substitute": "🔄 Dạy thay (-GV nghỉ / +GV dạy thay)",
+                    "deduct_only": "➖ Chỉ trừ giờ (GV nghỉ không có người dạy thay / Lớp nghỉ)",
+                    "add_only": "➕ Chỉ cộng giờ (Dạy bù / Dạy tăng tiết ngoài TKB)",
+                }[k],
+                horizontal=True,
+                key=f"adj_type_radio_{active_week.week_number}",
+            )
+
+            if adj_type in ("substitute", "deduct_only"):
+                col_abs, col_sub = st.columns(2)
+                absent_t = col_abs.selectbox(
+                    "Giáo viên nghỉ / bị trừ giờ",
+                    options=teacher_choices,
+                    index=None,
+                    placeholder="Gõ tên để tìm giáo viên nghỉ...",
+                    key=f"adj_absent_{active_week.week_number}",
+                )
+                sub_t: str | None = None
+                if adj_type == "substitute":
+                    sub_t = col_sub.selectbox(
+                        "Giáo viên dạy thay (được cộng giờ)",
+                        options=teacher_choices,
+                        index=None,
+                        placeholder="Gõ tên để tìm giáo viên dạy thay...",
+                        key=f"adj_sub_{active_week.week_number}",
+                    )
+                else:
+                    col_sub.info("Chế độ **Chỉ trừ giờ**: chỉ trừ tiết của giáo viên nghỉ, không cộng cho ai.")
+
+                # Lấy lịch TKB (đã loại trừ tiết Sinh hoạt) của giáo viên nghỉ trong tuần này
+                absent_slots = (
+                    db.get_teacher_week_slots(active_week.week_number, absent_t, exclude_sh=True)
+                    if absent_t
+                    else []
+                )
+
+                pick_options = ["Chọn trực tiếp từ lịch TKB tuần này (đã lọc bỏ tiết SH)", "Nhập nhanh theo số tiết"]
+                default_pick_idx = 0 if absent_slots else 1
+                pick_mode = st.radio(
+                    "Cách chọn tiết cần điều chỉnh",
+                    options=pick_options,
+                    index=default_pick_idx,
+                    horizontal=True,
+                    key=f"adj_pick_mode_{active_week.week_number}_{absent_t}",
+                )
+
+                if pick_mode == pick_options[0]:
+                    if not absent_t:
+                        st.caption("👆 Chọn **Giáo viên nghỉ** phía trên để xem ngay lịch dạy của thầy/cô trong tuần.")
+                    elif not absent_slots:
+                        st.warning(
+                            f"**{absent_t}** hiện không có tiết thực dạy nào (ngoài Sinh hoạt) trong TKB {active_week.week_header}. "
+                            "Bạn có thể chuyển sang mục **Nhập nhanh theo số tiết** nếu cần."
+                        )
+                    else:
+                        days_present = sorted({s["day"] for s in absent_slots})
+                        day_filter = st.selectbox(
+                            "Lọc nhanh theo Thứ (tùy chọn)",
+                            options=[None] + days_present,
+                            format_func=lambda d: "Tất cả các thứ trong tuần" if d is None else f"Thứ {d}",
+                            key=f"adj_day_filter_{active_week.week_number}_{absent_t}",
+                        )
+                        visible_slots = [
+                            s for s in absent_slots if day_filter is None or s["day"] == day_filter
+                        ]
+                        slot_labels = [
+                            f"{(s['session'] + ' ') if s['session'] else ''}T{s['day']}-t{s['period']} | Lớp {s['class_name']} — {s['subject_name']}"
+                            for s in visible_slots
+                        ]
+                        selected_indices = st.multiselect(
+                            "Tích chọn các tiết được dạy thay / nghỉ (có thể chọn nhiều tiết cùng lúc)",
+                            options=list(range(len(visible_slots))),
+                            format_func=lambda i: slot_labels[i],
+                            key=f"adj_slot_multi_{active_week.week_number}_{absent_t}_{day_filter}",
+                        )
+
+                        # Tự động kiểm tra trùng giờ của GV dạy thay
+                        if adj_type == "substitute" and sub_t and selected_indices:
+                            all_conflicts: list[str] = []
+                            for i in selected_indices:
+                                sl = visible_slots[i]
+                                all_conflicts.extend(
+                                    db.check_substitute_conflict(
+                                        active_week.week_number,
+                                        sub_t,
+                                        sl["day"],
+                                        sl["period"],
+                                        sl["session"],
+                                    )
+                                )
+                            if all_conflicts:
+                                st.warning(
+                                    "⚠️ **Cảnh báo trùng giờ của giáo viên dạy thay:**\n"
+                                    + "\n".join(f"- {c}" for c in all_conflicts)
+                                )
+
+                        reason_txt = st.text_input(
+                            "Lý do / Ghi chú (tùy chọn)",
+                            placeholder="VD: Đi hỗ trợ GVDG, nghỉ ốm, đi công tác...",
+                            key=f"adj_reason_pick_{active_week.week_number}",
+                        )
+
+                        if st.button(
+                            f"✅ Lưu {len(selected_indices)} tiết điều chỉnh vào Tuần {active_week.week_number}",
+                            type="primary",
+                            disabled=(len(selected_indices) == 0),
+                            key=f"btn_save_adj_pick_{active_week.week_number}",
+                        ):
+                            try:
+                                db.upsert_week(
+                                    active_week.week_number,
+                                    active_week.monday_dt,
+                                    month_year=active_week.month_year,
+                                    month_num=active_week.month_num,
+                                )
+                                for i in selected_indices:
+                                    sl = visible_slots[i]
+                                    db.add_adjustment(
+                                        week_number=active_week.week_number,
+                                        adj_type=adj_type,
+                                        absent_teacher=absent_t or "",
+                                        sub_teacher=sub_t or "",
+                                        periods_count=1,
+                                        day=sl["day"],
+                                        period=sl["period"],
+                                        session=sl["session"],
+                                        class_name=sl["class_name"],
+                                        subject_name=sl["subject_name"],
+                                        reason=reason_txt,
+                                        source_note="Nhập tay (chọn từ TKB)",
+                                    )
+                                _push_cloud_state_quiet(db)
+                                st.session_state["pending_select_week"] = active_week.week_number
+                                st.session_state["last_adj_notice"] = (
+                                    f"Đã lưu {len(selected_indices)} tiết điều chỉnh vào {active_week.week_header}."
+                                )
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+                else:
+                    # Nhập nhanh theo số tiết
+                    c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.2, 1.2, 1.2])
+                    day_val = c1.selectbox(
+                        "Thứ",
+                        options=[None, 2, 3, 4, 5, 6, 7],
+                        format_func=lambda d: "(Không rõ)" if d is None else f"Thứ {d}",
+                        key=f"adj_man_day_{active_week.week_number}",
+                    )
+                    sess_val = c2.selectbox(
+                        "Buổi",
+                        options=["", "Sáng", "Chiều"],
+                        format_func=lambda s: "(Không rõ)" if not s else s,
+                        key=f"adj_man_sess_{active_week.week_number}",
+                    )
+                    period_val = c3.selectbox(
+                        "Tiết (nếu 1 tiết)",
+                        options=[None, 1, 2, 3, 4, 5],
+                        format_func=lambda p: "(Nhiều / Không rõ)" if p is None else f"Tiết {p}",
+                        key=f"adj_man_per_{active_week.week_number}",
+                    )
+                    cls_val = c4.text_input("Lớp (tùy chọn)", placeholder="VD: 12A1", key=f"adj_man_cls_{active_week.week_number}")
+                    cnt_val = int(
+                        c5.number_input("Số tiết", min_value=1, max_value=20, value=1, step=1, key=f"adj_man_cnt_{active_week.week_number}")
+                    )
+                    c_subj, c_rs = st.columns([1, 2])
+                    subj_val = c_subj.text_input("Môn (tùy chọn)", placeholder="VD: Toán", key=f"adj_man_subj_{active_week.week_number}")
+                    reason_val = c_rs.text_input("Lý do / Ghi chú", placeholder="VD: Giáo viên bận công tác", key=f"adj_man_rs_{active_week.week_number}")
+
+                    if adj_type == "substitute" and sub_t and day_val and period_val:
+                        conflicts = db.check_substitute_conflict(
+                            active_week.week_number, sub_t, day_val, period_val, sess_val
+                        )
+                        if conflicts:
+                            st.warning("⚠️ **Cảnh báo trùng giờ:**\n" + "\n".join(f"- {c}" for c in conflicts))
+
+                    if st.button("✅ Lưu phiếu điều chỉnh", type="primary", key=f"btn_save_adj_man_{active_week.week_number}"):
+                        try:
+                            db.upsert_week(
+                                active_week.week_number,
+                                active_week.monday_dt,
+                                month_year=active_week.month_year,
+                                month_num=active_week.month_num,
+                            )
+                            db.add_adjustment(
+                                week_number=active_week.week_number,
+                                adj_type=adj_type,
+                                absent_teacher=absent_t or "",
+                                sub_teacher=sub_t or "",
+                                periods_count=cnt_val,
+                                day=day_val,
+                                period=period_val,
+                                session=sess_val,
+                                class_name=cls_val,
+                                subject_name=subj_val,
+                                reason=reason_val,
+                                source_note="Nhập tay",
+                            )
+                            _push_cloud_state_quiet(db)
+                            st.session_state["pending_select_week"] = active_week.week_number
+                            st.session_state["last_adj_notice"] = (
+                                f"Đã lưu phiếu {ADJ_TYPE_LABELS[adj_type]} ({cnt_val} tiết) vào {active_week.week_header}."
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+            else:
+                # Chỉ cộng giờ (add_only: dạy bù / tăng tiết)
+                add_t = st.selectbox(
+                    "Giáo viên được cộng giờ (dạy bù / tăng tiết)",
+                    options=teacher_choices,
+                    index=None,
+                    placeholder="Gõ tên để tìm giáo viên...",
+                    key=f"adj_add_teacher_{active_week.week_number}",
+                )
+                c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.2, 1.2, 1.2])
+                day_val = c1.selectbox(
+                    "Thứ",
+                    options=[None, 2, 3, 4, 5, 6, 7],
+                    format_func=lambda d: "(Không rõ)" if d is None else f"Thứ {d}",
+                    key=f"adj_add_day_{active_week.week_number}",
+                )
+                sess_val = c2.selectbox(
+                    "Buổi",
+                    options=["", "Sáng", "Chiều"],
+                    format_func=lambda s: "(Không rõ)" if not s else s,
+                    key=f"adj_add_sess_{active_week.week_number}",
+                )
+                period_val = c3.selectbox(
+                    "Tiết (nếu 1 tiết)",
+                    options=[None, 1, 2, 3, 4, 5],
+                    format_func=lambda p: "(Nhiều / Không rõ)" if p is None else f"Tiết {p}",
+                    key=f"adj_add_per_{active_week.week_number}",
+                )
+                cls_val = c4.text_input("Lớp (tùy chọn)", placeholder="VD: 12A1", key=f"adj_add_cls_{active_week.week_number}")
+                cnt_val = int(
+                    c5.number_input("Số tiết cộng", min_value=1, max_value=20, value=1, step=1, key=f"adj_add_cnt_{active_week.week_number}")
+                )
+                c_subj, c_rs = st.columns([1, 2])
+                subj_val = c_subj.text_input("Môn (tùy chọn)", placeholder="VD: Toán", key=f"adj_add_subj_{active_week.week_number}")
+                reason_val = c_rs.text_input("Lý do / Ghi chú", placeholder="VD: Dạy bù tiết nghỉ tuần trước", key=f"adj_add_rs_{active_week.week_number}")
+
+                if add_t and day_val and period_val:
+                    conflicts = db.check_substitute_conflict(
+                        active_week.week_number, add_t, day_val, period_val, sess_val
+                    )
+                    if conflicts:
+                        st.warning("⚠️ **Cảnh báo trùng giờ:**\n" + "\n".join(f"- {c}" for c in conflicts))
+
+                if st.button("✅ Lưu phiếu cộng giờ", type="primary", key=f"btn_save_adj_add_{active_week.week_number}"):
+                    try:
+                        db.upsert_week(
+                            active_week.week_number,
+                            active_week.monday_dt,
+                            month_year=active_week.month_year,
+                            month_num=active_week.month_num,
+                        )
+                        db.add_adjustment(
+                            week_number=active_week.week_number,
+                            adj_type="add_only",
+                            sub_teacher=add_t or "",
+                            periods_count=cnt_val,
+                            day=day_val,
+                            period=period_val,
+                            session=sess_val,
+                            class_name=cls_val,
+                            subject_name=subj_val,
+                            reason=reason_val,
+                            source_note="Nhập tay",
+                        )
+                        _push_cloud_state_quiet(db)
+                        st.session_state["pending_select_week"] = active_week.week_number
+                        st.session_state["last_adj_notice"] = (
+                            f"Đã lưu phiếu cộng {cnt_val} tiết cho {add_t} vào {active_week.week_header}."
+                        )
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+    else:
+        # Chế độ tải file Word PHAN CONG DAY THAY.docx
+        docx_nonce = st.session_state.get("docx_uploader_nonce", 0)
+        up_docx = st.file_uploader(
+            "Chọn file Word phân công dạy thay (.docx)",
+            type=["docx"],
+            key=f"docx_sub_uploader_{active_week.week_number}_{docx_nonce}",
+        )
+        if up_docx is not None:
+            try:
+                parsed_rows = parse_substitution_docx_bytes(
+                    up_docx.getvalue(),
+                    catalog_names=teacher_choices,
+                    filename=up_docx.name,
+                )
+            except DocxSubParseError as exc:
+                st.error(f"❌ Lỗi đọc file Word: {exc}")
+                parsed_rows = []
+
+            if up_docx is not None and not parsed_rows:
+                st.warning("Không tìm thấy dòng phân công dạy thay nào có dữ liệu trong file Word này.")
+            elif parsed_rows:
+                st.success(
+                    f"✅ Đọc được **{len(parsed_rows)} dòng** phân công dạy thay từ `{up_docx.name}`. "
+                    "Vui lòng kiểm tra khớp tên giáo viên (đặc biệt các dòng viết tắt `Thị` / `T.`) rồi bấm Lưu:"
+                )
+                confirmed_items: list[dict[str, Any]] = []
+                for idx, pr in enumerate(parsed_rows):
+                    with st.container(border=True):
+                        c_chk, c_meta, c_abs, c_sub = st.columns([0.5, 2.2, 2.5, 2.5])
+                        keep = c_chk.checkbox(
+                            "Chọn",
+                            value=True,
+                            key=f"docx_keep_{docx_nonce}_{idx}",
+                            label_visibility="collapsed",
+                        )
+                        time_lbl = " ".join(
+                            b
+                            for b in (
+                                pr.session,
+                                f"T{pr.day}-t{pr.period}" if pr.day and pr.period else (f"T{pr.day}" if pr.day else (f"Tiết {pr.period}" if pr.period else "")),
+                            )
+                            if b
+                        )
+                        c_meta.markdown(f"**#{idx + 1}** `{time_lbl or 'Chưa rõ giờ'}`")
+                        c_meta.caption(f"Lớp **{pr.class_name or '?'}** — {pr.subject_name or '?'}")
+                        if pr.note_raw:
+                            c_meta.caption(f"📝 {pr.note_raw}")
+
+                        abs_idx = teacher_choices.index(pr.absent_match) if pr.absent_match in teacher_choices else None
+                        chosen_abs = c_abs.selectbox(
+                            f"GV nghỉ (Word: {pr.absent_teacher_raw or 'trống'})",
+                            options=teacher_choices,
+                            index=abs_idx,
+                            placeholder="Chọn đúng GV nghỉ trong TKB...",
+                            key=f"docx_abs_{docx_nonce}_{idx}",
+                        )
+                        if pr.absent_match_status == "normalized":
+                            c_abs.caption(f"ℹ️ Gợi ý khớp từ `{pr.absent_teacher_raw}`")
+                        elif pr.absent_match_status in ("ambiguous", "unmatched"):
+                            c_abs.warning(f"⚠️ Cần chọn tay (Word ghi: `{pr.absent_teacher_raw}`)")
+
+                        sub_idx = teacher_choices.index(pr.sub_match) if pr.sub_match in teacher_choices else None
+                        chosen_sub = c_sub.selectbox(
+                            f"GV dạy thay (Word: {pr.sub_teacher_raw})",
+                            options=teacher_choices,
+                            index=sub_idx,
+                            placeholder="Chọn đúng GV dạy thay trong TKB...",
+                            key=f"docx_sub_{docx_nonce}_{idx}",
+                        )
+                        if pr.sub_match_status == "normalized":
+                            c_sub.caption(f"ℹ️ Gợi ý khớp từ `{pr.sub_teacher_raw}`")
+                        elif pr.sub_match_status in ("ambiguous", "unmatched"):
+                            c_sub.warning(f"⚠️ Cần chọn tay (Word ghi: `{pr.sub_teacher_raw}`)")
+
+                        if keep and chosen_sub and pr.day and pr.period:
+                            confs = db.check_substitute_conflict(
+                                active_week.week_number, chosen_sub, pr.day, pr.period, pr.session
+                            )
+                            if confs:
+                                st.warning("⚠️ " + " | ".join(confs))
+
+                        if keep:
+                            confirmed_items.append(
+                                {
+                                    "pr": pr,
+                                    "absent": chosen_abs,
+                                    "sub": chosen_sub,
+                                }
+                            )
+
+                if st.button(
+                    f"✅ Lưu {len(confirmed_items)} dòng dạy thay từ `{up_docx.name}` vào Tuần {active_week.week_number}",
+                    type="primary",
+                    width="stretch",
+                    disabled=(len(confirmed_items) == 0),
+                ):
+                    invalid = [
+                        i + 1
+                        for i, it in enumerate(confirmed_items)
+                        if not it["absent"] or not it["sub"] or it["absent"] == it["sub"]
+                    ]
+                    if invalid:
+                        st.error(
+                            f"Các dòng {invalid} chưa chọn đủ GV nghỉ & GV dạy thay hợp lệ (hoặc 2 GV đang trùng nhau). "
+                            "Vui lòng kiểm tra lại trước khi lưu."
+                        )
+                    else:
+                        db.upsert_week(
+                            active_week.week_number,
+                            active_week.monday_dt,
+                            month_year=active_week.month_year,
+                            month_num=active_week.month_num,
+                        )
+                        for it in confirmed_items:
+                            pr = it["pr"]
+                            db.add_adjustment(
+                                week_number=active_week.week_number,
+                                adj_type="substitute",
+                                absent_teacher=it["absent"],
+                                sub_teacher=it["sub"],
+                                periods_count=pr.periods_count,
+                                day=pr.day,
+                                period=pr.period,
+                                session=pr.session,
+                                class_name=pr.class_name,
+                                subject_name=pr.subject_name,
+                                reason=pr.note_raw,
+                                source_note=up_docx.name,
+                            )
+                        _push_cloud_state_quiet(db)
+                        st.session_state["pending_select_week"] = active_week.week_number
+                        st.session_state["docx_uploader_nonce"] = docx_nonce + 1
+                        st.session_state["last_adj_notice"] = (
+                            f"Đã lưu {len(confirmed_items)} dòng dạy thay từ `{up_docx.name}` vào {active_week.week_header}."
+                        )
+                        st.rerun()
+
+    st.divider()
+
+    # ---------------- Danh sách các phiếu điều chỉnh đã lưu của tuần ----------------
+    st.markdown(f"#### 📋 Các phiếu Dạy thay / Điều chỉnh đang áp dụng cho {active_week.week_header}")
+    saved_adjs = db.get_adjustments(active_week.week_number)
+    if not saved_adjs:
+        st.info("Tuần này chưa có phiếu dạy thay hoặc điều chỉnh giờ nào.")
+        return
+
+    for adj in saved_adjs:
+        with st.container(border=True):
+            c1, c2, c3, c4 = st.columns([2, 3.8, 1.2, 1])
+            c1.markdown(f"**{adj.type_label}**")
+            c1.caption(adj.context_tag or "(Nhập theo số tiết)")
+            if adj.adj_type == "substitute":
+                c2.markdown(f"➖ `{adj.absent_teacher}`  ➜  ➕ **`{adj.sub_teacher}`**")
+            elif adj.adj_type == "deduct_only":
+                c2.markdown(f"➖ Trừ giờ: **`{adj.absent_teacher}`**")
+            else:
+                c2.markdown(f"➕ Cộng giờ: **`{adj.sub_teacher}`**")
+            extra_info = " | ".join(b for b in (adj.reason, f"Nguồn: {adj.source_note}") if b)
+            c2.caption(extra_info)
+            c3.metric("Số tiết", adj.periods_count)
+            if c4.button("🗑️ Xóa", key=f"del_adj_{adj.id}"):
+                db.delete_adjustment(adj.id)
+                _push_cloud_state_quiet(db)
+                st.rerun()
+
+
 def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> None:
     if db.get_week(active_week.week_number) is None:
         st.subheader(f"📊 Tổng hợp giờ dạy & Đối chiếu nguồn — {active_week.week_header}")
@@ -706,15 +1201,16 @@ def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> No
         return
 
     # KPI metrics
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Mảnh nguồn", totals["source_count"])
     active_cnt = totals.get(
         "active_teacher_count", sum(1 for r in teachers if r.get("total_tkb", 0) > 0)
     )
-    m2.metric("GV có lịch / Tổng GV", f"{active_cnt} / {totals['teacher_count']}")
+    m2.metric("GV có lịch / Tổng", f"{active_cnt} / {totals['teacher_count']}")
     m3.metric("Tổng tiết TKB", totals["total_tkb"])
     m4.metric("Tiết SH bị trừ", totals["total_sh"])
-    m5.metric("Tổng tiết thực dạy", totals["total_actual"])
+    m5.metric("Phiếu dạy thay", totals.get("adjustment_count", 0))
+    m6.metric("Tổng thực dạy", totals["total_actual"])
 
     # Cảnh báo tham khảo tên gần giống (KHÔNG tự gộp)
     similar = agg["similar_name_warnings"]
@@ -755,12 +1251,18 @@ def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> No
                 try:
                     state_rows = db.export_state_rows()
                     resp = sync_week_to_sheets(gas_url, api_secret, agg, state_rows=state_rows)
+                    sub_info = (
+                        f"\n- Sheet dạy thay: **{resp.get('subSheet', 'Theo dõi dạy thay')}** "
+                        f"({resp.get('subRowsWritten', len(agg.get('adjustment_rows', [])))} phiếu tuần này)"
+                        if agg.get("adjustment_rows")
+                        else ""
+                    )
                     st.success(
                         f"✅ Đồng bộ thành công lên Google Trang tính!\n\n"
                         f"- Sheet tháng: **{resp.get('monthSheet', week.month_label)}** "
                         f"(cột `{resp.get('weekHeader', week.week_header)}`, {resp.get('teacherCount', len(teachers))} GV)\n"
                         f"- Sheet tổng hợp: **{resp.get('summarySheet', 'Tổng số giờ giáo viên')}** "
-                        f"({resp.get('monthCount', '?')} tháng)\n"
+                        f"({resp.get('monthCount', '?')} tháng){sub_info}\n"
                         f"- Sheet đối chiếu: **{resp.get('auditSheet', 'Chi tiết đối chiếu')}** "
                         f"({resp.get('auditRowsWritten', len(agg['detail_rows']))} dòng tuần này)"
                     )
@@ -796,9 +1298,10 @@ def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> No
                 "STT": t["stt"],
                 "Họ tên giáo viên": t["teacher_name"],
                 "Môn dạy": t["subjects"],
-                "Phân bổ theo từng file TKB nguồn": t["breakdown_text"].replace("\n", " | "),
+                "Phân bổ theo từng file TKB nguồn & điều chỉnh": t["breakdown_text"].replace("\n", " | "),
                 "Tổng tiết TKB": t["total_tkb"],
-                "Tiết sinh hoạt bị trừ": t["sh_deducted"],
+                "Tiết SH bị trừ": t["sh_deducted"],
+                "Điều chỉnh (+/-)": t.get("adj_net", 0),
                 "Số tiết thực dạy": t["actual_taught"],
             }
             for t in filtered
@@ -899,9 +1402,10 @@ def main() -> None:
 
     active_week = _render_sidebar(db)
 
-    tab1, tab2, tab3 = st.tabs(
+    tab1, tab2, tab3, tab4 = st.tabs(
         [
             "📂 Nạp file .TKB & Mảnh nguồn",
+            "🔄 Dạy thay & Điều chỉnh giờ",
             "📊 Tổng hợp tuần & Đồng bộ Sheets",
             "🗓️ Tổng quan các tuần đã lưu",
         ]
@@ -909,8 +1413,10 @@ def main() -> None:
     with tab1:
         _render_upload_tab(db, active_week)
     with tab2:
-        _render_preview_and_sync_tab(db, active_week)
+        _render_adjustments_tab(db, active_week)
     with tab3:
+        _render_preview_and_sync_tab(db, active_week)
+    with tab4:
         _render_overview_tab(db)
 
 

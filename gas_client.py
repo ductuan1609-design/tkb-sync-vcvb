@@ -175,6 +175,24 @@ def build_sync_payload(
         for d in aggregated["detail_rows"]
     ]
 
+    adjustment_payload = [
+        {
+            "week_label": a["week_label"],
+            "monday_date": a["monday_date"],
+            "month_label": a["month_label"],
+            "type_label": a["type_label"],
+            "time_display": a["time_display"],
+            "class_name": a["class_name"],
+            "subject_name": a["subject_name"],
+            "absent_teacher": a["absent_teacher"],
+            "sub_teacher": a["sub_teacher"],
+            "periods_count": int(a["periods_count"]),
+            "reason": a["reason"],
+            "source_note": a["source_note"],
+        }
+        for a in aggregated.get("adjustment_rows", [])
+    ]
+
     payload = {
         "secret": api_secret,
         "action": "sync_week",
@@ -200,6 +218,7 @@ def build_sync_payload(
         },
         "teachers": teachers_payload,
         "detail_rows": detail_payload,
+        "adjustment_rows": adjustment_payload,
     }
     if state_rows is not None:
         payload["state_rows"] = state_rows

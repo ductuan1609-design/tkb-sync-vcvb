@@ -66,6 +66,56 @@ class SourceSlotRecord:
     slots: list[ScheduleSlot]
 
 
+ADJ_TYPE_LABELS = {
+    "substitute": "Dạy thay",
+    "deduct_only": "Chỉ trừ giờ (nghỉ)",
+    "add_only": "Chỉ cộng giờ (dạy bù / tăng tiết)",
+}
+
+
+@dataclass
+class AdjustmentRecord:
+    """Một phiếu điều chỉnh / dạy thay trong tuần."""
+
+    id: int
+    week_number: int
+    adj_type: str  # 'substitute' | 'deduct_only' | 'add_only'
+    day: int | None  # 2..7
+    period: int | None  # 1..5
+    session: str  # 'Sáng' | 'Chiều' | ''
+    class_name: str
+    subject_name: str
+    absent_teacher: str
+    sub_teacher: str
+    periods_count: int
+    reason: str
+    source_note: str
+    created_at: str
+
+    @property
+    def type_label(self) -> str:
+        return ADJ_TYPE_LABELS.get(self.adj_type, self.adj_type)
+
+    @property
+    def time_display(self) -> str:
+        parts: list[str] = []
+        if self.session:
+            parts.append(self.session)
+        if self.day:
+            if self.period:
+                parts.append(f"T{self.day}-t{self.period}")
+            else:
+                parts.append(f"T{self.day}")
+        elif self.period:
+            parts.append(f"Tiết {self.period}")
+        return " ".join(parts)
+
+    @property
+    def context_tag(self) -> str:
+        bits = [b for b in (self.time_display, self.class_name, self.subject_name) if b]
+        return ", ".join(bits)
+
+
 def _format_schedule_detail(slots: Sequence[ScheduleSlot], sh_keywords: Sequence[str]) -> str:
     """Định dạng danh sách lớp - thứ/tiết gọn, dễ đối chiếu."""
     by_cls: dict[str, list[str]] = defaultdict(list)
@@ -129,6 +179,24 @@ class TKBDatabase:
                     teacher_code TEXT NOT NULL DEFAULT '',
                     department TEXT NOT NULL DEFAULT '',
                     known_subjects TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS adjustments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    week_number INTEGER NOT NULL,
+                    adj_type TEXT NOT NULL,
+                    day INTEGER,
+                    period INTEGER,
+                    session TEXT NOT NULL DEFAULT '',
+                    class_name TEXT NOT NULL DEFAULT '',
+                    subject_name TEXT NOT NULL DEFAULT '',
+                    absent_teacher TEXT NOT NULL DEFAULT '',
+                    sub_teacher TEXT NOT NULL DEFAULT '',
+                    periods_count INTEGER NOT NULL DEFAULT 1,
+                    reason TEXT NOT NULL DEFAULT '',
+                    source_note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (week_number) REFERENCES weeks(week_number) ON DELETE CASCADE
                 );
                 """
             )
@@ -477,6 +545,193 @@ class TKBDatabase:
                 copied.append(src.slot_label)
         return copied
 
+    # ---------------- Adjustments (Dạy thay / Trừ giờ / Cộng giờ) ----------------
+
+    def add_adjustment(
+        self,
+        week_number: int,
+        adj_type: str,
+        absent_teacher: str = "",
+        sub_teacher: str = "",
+        periods_count: int = 1,
+        day: int | None = None,
+        period: int | None = None,
+        session: str = "",
+        class_name: str = "",
+        subject_name: str = "",
+        reason: str = "",
+        source_note: str = "Nhập tay",
+    ) -> int:
+        """Thêm một phiếu điều chỉnh / dạy thay cho tuần."""
+        if adj_type not in ADJ_TYPE_LABELS:
+            raise ValueError(f"Loại điều chỉnh không hợp lệ: {adj_type}")
+        cnt = int(periods_count)
+        if cnt < 1:
+            raise ValueError("Số tiết điều chỉnh phải lớn hơn hoặc bằng 1.")
+
+        abs_norm = normalize_teacher_name(absent_teacher)
+        sub_norm = normalize_teacher_name(sub_teacher)
+
+        if adj_type == "substitute":
+            if not abs_norm or not sub_norm:
+                raise ValueError("Dạy thay phải chọn đủ cả Giáo viên nghỉ và Giáo viên dạy thay.")
+            if abs_norm == sub_norm:
+                raise ValueError("Giáo viên nghỉ và Giáo viên dạy thay không thể là cùng một người.")
+        elif adj_type == "deduct_only":
+            if not abs_norm:
+                raise ValueError("Vui lòng chọn Giáo viên bị trừ giờ.")
+            sub_norm = ""
+        elif adj_type == "add_only":
+            if not sub_norm:
+                raise ValueError("Vui lòng chọn Giáo viên được cộng giờ.")
+            abs_norm = ""
+
+        now_str = dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO adjustments(
+                    week_number, adj_type, day, period, session, class_name, subject_name,
+                    absent_teacher, sub_teacher, periods_count, reason, source_note, created_at
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(week_number),
+                    adj_type,
+                    int(day) if day is not None else None,
+                    int(period) if period is not None else None,
+                    normalize_teacher_name(session),
+                    normalize_teacher_name(class_name),
+                    normalize_teacher_name(subject_name),
+                    abs_norm,
+                    sub_norm,
+                    cnt,
+                    normalize_teacher_name(reason),
+                    normalize_teacher_name(source_note) or "Nhập tay",
+                    now_str,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_adjustments(self, week_number: int) -> list[AdjustmentRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM adjustments
+                WHERE week_number = ?
+                ORDER BY COALESCE(day, 99) ASC, COALESCE(period, 99) ASC, id ASC
+                """,
+                (int(week_number),),
+            ).fetchall()
+            return [
+                AdjustmentRecord(
+                    id=r["id"],
+                    week_number=r["week_number"],
+                    adj_type=r["adj_type"],
+                    day=r["day"],
+                    period=r["period"],
+                    session=r["session"],
+                    class_name=r["class_name"],
+                    subject_name=r["subject_name"],
+                    absent_teacher=r["absent_teacher"],
+                    sub_teacher=r["sub_teacher"],
+                    periods_count=r["periods_count"],
+                    reason=r["reason"],
+                    source_note=r["source_note"],
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ]
+
+    def delete_adjustment(self, adj_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM adjustments WHERE id = ?", (int(adj_id),))
+
+    def clear_adjustments(self, week_number: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM adjustments WHERE week_number = ?", (int(week_number),))
+
+    def get_teacher_week_slots(
+        self,
+        week_number: int,
+        teacher_name: str,
+        sh_keywords: Sequence[str] | None = None,
+        exclude_sh: bool = True,
+    ) -> list[dict]:
+        """Lấy danh sách các ô tiết dạy của 1 giáo viên trong tuần (mặc định loại trừ tiết Sinh hoạt)."""
+        norm_t = normalize_teacher_name(teacher_name)
+        keywords = tuple(sh_keywords) if sh_keywords is not None else self.get_sh_keywords()
+        result: list[dict] = []
+        for sr in self.get_source_slots(week_number):
+            lbl_low = sr.slot_label.casefold()
+            session = "Sáng" if "sáng" in lbl_low or "sang" in lbl_low else (
+                "Chiều" if "chiều" in lbl_low or "chieu" in lbl_low else ""
+            )
+            for s in sr.slots:
+                if normalize_teacher_name(s.teacher_name) != norm_t:
+                    continue
+                if exclude_sh and is_sinh_hoat_subject(s.subject_name, s.subject_code, keywords):
+                    continue
+                result.append(
+                    {
+                        "slot_label": sr.slot_label,
+                        "session": session,
+                        "day": s.day,
+                        "period": s.period,
+                        "class_name": s.class_name,
+                        "subject_name": s.subject_name,
+                        "subject_code": s.subject_code,
+                    }
+                )
+        result.sort(key=lambda x: (x["day"], x["period"], x["session"], x["class_name"]))
+        return result
+
+    def check_substitute_conflict(
+        self,
+        week_number: int,
+        sub_teacher: str,
+        day: int | None,
+        period: int | None,
+        session: str = "",
+    ) -> list[str]:
+        """Kiểm tra giáo viên dạy thay có bị trùng giờ dạy trên TKB tuần hoặc phiếu dạy thay khác không."""
+        if not sub_teacher or day is None or period is None:
+            return []
+        norm_sub = normalize_teacher_name(sub_teacher)
+        sess_low = session.casefold().strip()
+        conflicts: list[str] = []
+
+        # 1. Kiểm tra trùng giờ với lịch TKB của chính GV dạy thay
+        for item in self.get_teacher_week_slots(week_number, norm_sub, exclude_sh=False):
+            if item["day"] != day or item["period"] != period:
+                continue
+            item_sess = item["session"].casefold().strip()
+            # Nếu biết rõ cả 2 buổi và khác buổi (Sáng vs Chiều) -> không trùng
+            if sess_low and item_sess and sess_low != item_sess:
+                continue
+            buoi_txt = f" ({item['session']})" if item["session"] else f" [{item['slot_label']}]"
+            conflicts.append(
+                f"Trùng TKB: {norm_sub} đang dạy {item['subject_name']} lớp {item['class_name']} "
+                f"tại T{day}-t{period}{buoi_txt}."
+            )
+
+        # 2. Kiểm tra trùng giờ với phiếu dạy thay đã nhập trước đó trong cùng tuần
+        for adj in self.get_adjustments(week_number):
+            if adj.sub_teacher != norm_sub:
+                continue
+            if adj.day != day or adj.period != period:
+                continue
+            adj_sess = adj.session.casefold().strip()
+            if sess_low and adj_sess and sess_low != adj_sess:
+                continue
+            conflicts.append(
+                f"Trùng phiếu dạy thay khác: {norm_sub} đã được phân dạy thay "
+                f"({adj.context_tag or f'T{day}-t{period}'})."
+            )
+
+        return conflicts
+
     # ---------------- Aggregation & Audit ----------------
 
     def aggregate_week(
@@ -492,6 +747,7 @@ class TKBDatabase:
 
         keywords = tuple(sh_keywords) if sh_keywords is not None else self.get_sh_keywords()
         source_records = self.get_source_slots(week_number)
+        adjustments = self.get_adjustments(week_number)
         synced_at = sync_time_str or dt.datetime.now().strftime("%d/%m/%Y %H:%M")
 
         # Gom theo giáo viên (tên đã chuẩn hóa NFC + khoảng trắng; TUYỆT ĐỐI không fuzzy merge)
@@ -499,8 +755,6 @@ class TKBDatabase:
         teacher_all_slots: dict[str, list[ScheduleSlot]] = defaultdict(list)
         # (teacher_name, slot_label) -> list[ScheduleSlot]
         teacher_by_source: dict[tuple[str, str], list[ScheduleSlot]] = defaultdict(list)
-
-        source_map: dict[str, SourceSlotRecord] = {sr.slot_label: sr for sr in source_records}
 
         for sr in source_records:
             for slot in sr.slots:
@@ -510,6 +764,38 @@ class TKBDatabase:
                 if not is_sinh_hoat_subject(slot.subject_name, slot.subject_code, keywords):
                     if slot.subject_name not in teacher_subjects[tname]:
                         teacher_subjects[tname].append(slot.subject_name)
+
+        # Gom các phiếu điều chỉnh / dạy thay theo giáo viên bị trừ và giáo viên được cộng
+        adj_deduct_by_teacher: dict[str, list[AdjustmentRecord]] = defaultdict(list)
+        adj_add_by_teacher: dict[str, list[AdjustmentRecord]] = defaultdict(list)
+        extra_adj_teachers: set[str] = set()
+        adjustment_rows: list[dict] = []
+
+        for adj in adjustments:
+            if adj.absent_teacher:
+                adj_deduct_by_teacher[adj.absent_teacher].append(adj)
+                extra_adj_teachers.add(adj.absent_teacher)
+            if adj.sub_teacher:
+                adj_add_by_teacher[adj.sub_teacher].append(adj)
+                extra_adj_teachers.add(adj.sub_teacher)
+            adjustment_rows.append(
+                {
+                    "id": adj.id,
+                    "week_label": f"Tuần {week.week_number}",
+                    "monday_date": week.monday_display,
+                    "month_label": week.month_label,
+                    "type_label": adj.type_label,
+                    "adj_type": adj.adj_type,
+                    "time_display": adj.time_display,
+                    "class_name": adj.class_name,
+                    "subject_name": adj.subject_name,
+                    "absent_teacher": adj.absent_teacher,
+                    "sub_teacher": adj.sub_teacher,
+                    "periods_count": adj.periods_count,
+                    "reason": adj.reason,
+                    "source_note": adj.source_note,
+                }
+            )
 
         # Xây dựng thứ tự giáo viên chuẩn theo đúng danh mục TKB (kể cả GV không có tiết tuần này)
         catalog_rows = self.get_teacher_catalog()
@@ -522,7 +808,7 @@ class TKBDatabase:
             if tn not in seen_names:
                 seen_names.add(tn)
                 ordered_teacher_names.append(tn)
-        for tn in sorted(teacher_all_slots.keys(), key=lambda x: x.casefold()):
+        for tn in sorted(set(teacher_all_slots.keys()) | extra_adj_teachers, key=lambda x: x.casefold()):
             if tn not in seen_names:
                 seen_names.add(tn)
                 ordered_teacher_names.append(tn)
@@ -544,14 +830,21 @@ class TKBDatabase:
                         subjs_in_slots.append(s.subject_name)
                 subjects_str = cat_info.get("known_subjects") or ", ".join(subjs_in_slots)
             else:
-                # Giáo viên có 0 tiết tuần này: lấy môn chuyên môn đã biết hoặc Tổ chuyên môn từ TKB
+                # Giáo viên có 0 tiết TKB tuần này: lấy môn chuyên môn đã biết hoặc Tổ chuyên môn từ TKB
                 subjects_str = cat_info.get("known_subjects") or cat_info.get("department") or ""
 
             total_tkb = len(all_slots)
             sh_deducted = sum(
                 1 for s in all_slots if is_sinh_hoat_subject(s.subject_name, s.subject_code, keywords)
             )
-            actual_taught = total_tkb - sh_deducted
+            base_taught = total_tkb - sh_deducted
+
+            deduct_list = adj_deduct_by_teacher.get(tname, [])
+            add_list = adj_add_by_teacher.get(tname, [])
+            adj_deducted = sum(a.periods_count for a in deduct_list)
+            adj_added = sum(a.periods_count for a in add_list)
+            adj_net = adj_added - adj_deducted
+            actual_taught = max(0, base_taught + adj_net)
 
             # Phân bổ theo từng file TKB nguồn
             source_breakdown: list[dict] = []
@@ -610,8 +903,61 @@ class TKBDatabase:
                     }
                 )
 
+            # Thêm phần Điều chỉnh / Dạy thay vào ghi chú ô, bảng phân bổ và Chi tiết đối chiếu
+            if deduct_list or add_list:
+                note_lines.append("Điều chỉnh / Dạy thay:")
+                for a in deduct_list:
+                    ctx = f" ({a.context_tag})" if a.context_tag else ""
+                    if a.adj_type == "substitute":
+                        desc = f"Nhờ {a.sub_teacher} dạy thay{ctx}: -{a.periods_count} tiết"
+                    else:
+                        rs = f" — {a.reason}" if a.reason else ""
+                        desc = f"Trừ giờ nghỉ{ctx}{rs}: -{a.periods_count} tiết"
+                    note_lines.append(f"- {desc}")
+                    breakdown_parts.append(desc)
+                    detail_rows.append(
+                        {
+                            "week_label": f"Tuần {week.week_number}",
+                            "monday_date": week.monday_display,
+                            "month_label": week.month_label,
+                            "teacher_name": tname,
+                            "subjects": a.subject_name or subjects_str,
+                            "slot_label": "Điều chỉnh",
+                            "original_filename": a.source_note or "Dạy thay / Điều chỉnh",
+                            "tkb_count": 0,
+                            "sh_count": 0,
+                            "actual_count": -a.periods_count,
+                            "schedule_detail": desc + (f" ({a.reason})" if a.reason and a.adj_type == "substitute" else ""),
+                        }
+                    )
+                for a in add_list:
+                    ctx = f" ({a.context_tag})" if a.context_tag else ""
+                    if a.adj_type == "substitute":
+                        desc = f"Dạy thay {a.absent_teacher}{ctx}: +{a.periods_count} tiết"
+                    else:
+                        rs = f" — {a.reason}" if a.reason else ""
+                        desc = f"Cộng giờ dạy bù/tăng tiết{ctx}{rs}: +{a.periods_count} tiết"
+                    note_lines.append(f"+ {desc}")
+                    breakdown_parts.append(desc)
+                    detail_rows.append(
+                        {
+                            "week_label": f"Tuần {week.week_number}",
+                            "monday_date": week.monday_display,
+                            "month_label": week.month_label,
+                            "teacher_name": tname,
+                            "subjects": a.subject_name or subjects_str,
+                            "slot_label": "Điều chỉnh",
+                            "original_filename": a.source_note or "Dạy thay / Điều chỉnh",
+                            "tkb_count": 0,
+                            "sh_count": 0,
+                            "actual_count": a.periods_count,
+                            "schedule_detail": desc + (f" ({a.reason})" if a.reason and a.adj_type == "substitute" else ""),
+                        }
+                    )
+
             note_lines.append(f"Tổng thực dạy: {actual_taught} tiết")
-            cell_note = "\n".join(note_lines) if actual_taught > 0 else ""
+            has_activity = actual_taught > 0 or adj_deducted > 0 or adj_added > 0
+            cell_note = "\n".join(note_lines) if has_activity else ""
 
             teacher_rows.append(
                 {
@@ -622,6 +968,9 @@ class TKBDatabase:
                     "department": cat_info.get("department", ""),
                     "total_tkb": total_tkb,
                     "sh_deducted": sh_deducted,
+                    "adj_deducted": adj_deducted,
+                    "adj_added": adj_added,
+                    "adj_net": adj_net,
                     "actual_taught": actual_taught,
                     "source_breakdown": source_breakdown,
                     "breakdown_text": "\n".join(breakdown_parts),
@@ -637,6 +986,8 @@ class TKBDatabase:
             header_note_lines.append(
                 f"- [{sr.slot_label}] {sr.original_filename} ({sr.total_slots} tiết TKB){inh}"
             )
+        if adjustments:
+            header_note_lines.append(f"- Có {len(adjustments)} phiếu dạy thay / điều chỉnh giờ")
         header_note_lines.append(f"Đồng bộ lúc: {synced_at}")
         week_header_note = "\n".join(header_note_lines)
 
@@ -647,6 +998,8 @@ class TKBDatabase:
         return {
             "week": week,
             "source_slots": source_records,
+            "adjustments": adjustments,
+            "adjustment_rows": adjustment_rows,
             "sh_keywords": keywords,
             "synced_at": synced_at,
             "week_header_note": week_header_note,
@@ -655,10 +1008,14 @@ class TKBDatabase:
             "similar_name_warnings": similar_warnings,
             "summary_totals": {
                 "teacher_count": len(teacher_rows),
-                "active_teacher_count": sum(1 for r in teacher_rows if r["total_tkb"] > 0),
+                "active_teacher_count": sum(
+                    1 for r in teacher_rows if r["total_tkb"] > 0 or r["adj_added"] > 0 or r["adj_deducted"] > 0
+                ),
                 "source_count": len(source_records),
+                "adjustment_count": len(adjustments),
                 "total_tkb": sum(r["total_tkb"] for r in teacher_rows),
                 "total_sh": sum(r["sh_deducted"] for r in teacher_rows),
+                "total_adj_net": sum(r["adj_net"] for r in teacher_rows),
                 "total_actual": sum(r["actual_taught"] for r in teacher_rows),
             },
         }
@@ -741,6 +1098,40 @@ class TKBDatabase:
                         ]
                     )
 
+        # 5. Các phiếu điều chỉnh / dạy thay của từng tuần
+        for w in weeks:
+            adjs = self.get_adjustments(w.week_number)
+            if not adjs:
+                continue
+            compact_adjs = [
+                {
+                    "adj_type": a.adj_type,
+                    "day": a.day,
+                    "period": a.period,
+                    "session": a.session,
+                    "class_name": a.class_name,
+                    "subject_name": a.subject_name,
+                    "absent_teacher": a.absent_teacher,
+                    "sub_teacher": a.sub_teacher,
+                    "periods_count": a.periods_count,
+                    "reason": a.reason,
+                    "source_note": a.source_note,
+                    "created_at": a.created_at,
+                }
+                for a in adjs
+            ]
+            for idx, chunk in enumerate(_compress_chunks(compact_adjs)):
+                rows.append(
+                    [
+                        "ADJ",
+                        str(w.week_number),
+                        "",
+                        idx,
+                        json.dumps({"count": len(adjs)}) if idx == 0 else "",
+                        chunk,
+                    ]
+                )
+
         return rows
 
     def import_state_rows(self, rows: list[list]) -> dict:
@@ -760,6 +1151,7 @@ class TKBDatabase:
         weeks_list: list[dict] = []
         slot_metas: dict[tuple[int, str], dict] = {}
         slot_chunks: dict[tuple[int, str], dict[int, str]] = defaultdict(dict)
+        adj_chunks: dict[int, dict[int, str]] = defaultdict(dict)
 
         for r in rows:
             if len(r) < 6:
@@ -783,6 +1175,8 @@ class TKBDatabase:
                 if chunk_idx == 0 and meta_str:
                     slot_metas[k] = json.loads(meta_str)
                 slot_chunks[k][chunk_idx] = chunk_data
+            elif r_type == "ADJ" and key1:
+                adj_chunks[int(key1)][chunk_idx] = chunk_data
 
         catalog_items: list[dict] = (
             _decompress_chunks(catalog_chunks) if catalog_chunks else []  # type: ignore[assignment]
@@ -798,6 +1192,7 @@ class TKBDatabase:
                         (k, str(settings_meta[k])),
                     )
 
+            conn.execute("DELETE FROM adjustments")
             conn.execute("DELETE FROM source_slots")
             conn.execute("DELETE FROM weeks")
             conn.execute("DELETE FROM teacher_catalog")
@@ -872,8 +1267,39 @@ class TKBDatabase:
                 )
                 restored_slots += 1
 
+            restored_adjs = 0
+            for w_num, chunks in adj_chunks.items():
+                adj_list = _decompress_chunks(chunks)
+                for a in adj_list:  # type: ignore[union-attr]
+                    conn.execute(
+                        """
+                        INSERT INTO adjustments(
+                            week_number, adj_type, day, period, session, class_name, subject_name,
+                            absent_teacher, sub_teacher, periods_count, reason, source_note, created_at
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            w_num,
+                            str(a["adj_type"]),
+                            a.get("day"),
+                            a.get("period"),
+                            str(a.get("session", "")),
+                            str(a.get("class_name", "")),
+                            str(a.get("subject_name", "")),
+                            normalize_teacher_name(str(a.get("absent_teacher", ""))),
+                            normalize_teacher_name(str(a.get("sub_teacher", ""))),
+                            int(a.get("periods_count", 1)),
+                            str(a.get("reason", "")),
+                            str(a.get("source_note", "Nhập tay")),
+                            str(a.get("created_at", "")),
+                        ),
+                    )
+                    restored_adjs += 1
+
         return {
             "weeks": len(weeks_list),
             "slots": restored_slots,
             "teachers": len(catalog_items),
+            "adjustments": restored_adjs,
         }

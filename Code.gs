@@ -18,6 +18,7 @@
 const API_SECRET = "THAY_BANG_MA_BI_MAT_CUA_BAN";
 
 const SUMMARY_SHEET_NAME = "Tổng số giờ giáo viên";
+const SUB_SHEET_NAME = "Theo dõi dạy thay";
 const AUDIT_SHEET_NAME = "Chi tiết đối chiếu";
 const STATE_SHEET_NAME = "_TKB_LuuVet";
 const MONTH_SHEET_REGEX = /^Tháng\s+(\d{1,2})\s+năm\s+(\d{4})$/;
@@ -129,6 +130,7 @@ function handleSyncWeek(ss, payload) {
   var week = payload.week;
   var teachers = payload.teachers || [];
   var detailRows = payload.detail_rows || [];
+  var adjustmentRows = payload.adjustment_rows || [];
 
   if (!week || !week.month_label || !week.week_header) {
     throw new Error("Thiếu thông tin tuần (week.month_label hoặc week.week_header).");
@@ -140,7 +142,10 @@ function handleSyncWeek(ss, payload) {
   // 1b. Đồng bộ danh sách & thứ tự GV chuẩn TKB sang tất cả các sheet tháng khác đã có
   alignOtherMonthSheetsToTkbOrder(ss, week.month_label, teachers);
 
-  // 2. Tạo hoặc cập nhật sheet Chi tiết đối chiếu
+  // 2. Tạo hoặc cập nhật sheet Theo dõi dạy thay (nếu có dữ liệu hoặc sheet đã tồn tại)
+  var subRowsWritten = syncSubstitutionSheet(ss, week, adjustmentRows);
+
+  // 2b. Tạo hoặc cập nhật sheet Chi tiết đối chiếu
   var auditRowsWritten = syncAuditSheet(ss, week, detailRows);
 
   // 3. Tạo hoặc dựng lại sheet Tổng số giờ giáo viên (luôn đặt đầu tiên, đúng thứ tự TKB)
@@ -156,7 +161,7 @@ function handleSyncWeek(ss, payload) {
     handlePushState(ss, payload.state_rows);
   }
 
-  // 5. Sắp xếp lại thứ tự các tab: Tổng -> các Tháng theo thời gian -> Chi tiết đối chiếu -> _TKB_LuuVet (ẩn)
+  // 5. Sắp xếp lại thứ tự các tab: Tổng -> các Tháng -> Theo dõi dạy thay -> Chi tiết đối chiếu -> _TKB_LuuVet (ẩn)
   reorderSheets(ss);
 
   // 6. Xóa Sheet1 / Trang tính1 mặc định nếu hoàn toàn trống
@@ -169,6 +174,8 @@ function handleSyncWeek(ss, payload) {
     teacherCount: monthInfo.teacherCount,
     summarySheet: SUMMARY_SHEET_NAME,
     monthCount: summaryInfo.monthCount,
+    subSheet: SUB_SHEET_NAME,
+    subRowsWritten: subRowsWritten,
     auditSheet: AUDIT_SHEET_NAME,
     auditRowsWritten: auditRowsWritten,
   };
@@ -257,8 +264,8 @@ function syncMonthSheet(ss, week, incomingTeachers) {
 
     var actualVal = Number(item.actual_taught || 0);
     teacherMap[name].weekValues[targetHeader] = actualVal;
-    // Nếu giáo viên có 0 tiết thì xóa ghi chú; > 0 tiết thì gắn ghi chú chi tiết nguồn file TKB
-    teacherMap[name].weekNotes[targetHeader] = actualVal > 0 ? String(item.cell_note || "") : "";
+    // Giữ nguyên ghi chú ô khi có phát sinh giờ hoặc điều chỉnh dạy thay; trống thì xóa ghi chú
+    teacherMap[name].weekNotes[targetHeader] = item.cell_note ? String(item.cell_note) : "";
   }
 
   // Sắp xếp giáo viên ĐÚNG THEO THỨ TỰ DANH MỤC TKB (VD: 1. Bùi Thị Lan Anh, 2. Bùi Thị Thúy Hà, ...)
@@ -314,7 +321,7 @@ function syncMonthSheet(ss, week, incomingTeachers) {
       var wh = weekHeaders[wi];
       var val = tRec.weekValues.hasOwnProperty(wh) ? Number(tRec.weekValues[wh]) : 0;
       rowVals.push(val);
-      rowNotes.push(val > 0 ? String(tRec.weekNotes[wh] || "") : "");
+      rowNotes.push(String(tRec.weekNotes[wh] || ""));
     }
 
     var sumFormula =
@@ -436,7 +443,7 @@ function alignOtherMonthSheetsToTkbOrder(ss, currentMonthName, incomingTeachers)
         var wh = weekHeaders[wi];
         var val = tRec.weekValues.hasOwnProperty(wh) ? Number(tRec.weekValues[wh]) : 0;
         rowVals.push(val);
-        rowNotes.push(val > 0 ? String(tRec.weekNotes[wh] || "") : "");
+        rowNotes.push(String(tRec.weekNotes[wh] || ""));
       }
       var sumFormula =
         "=SUM(" + firstWeekColLetter + sheetRow + ":" + lastWeekColLetter + sheetRow + ")";
@@ -731,6 +738,131 @@ function readExistingSummaryQuotas(sheet) {
 }
 
 // ============================================================================
+// 2b. SHEET "Theo dõi dạy thay"
+// ============================================================================
+
+function syncSubstitutionSheet(ss, week, adjustmentRows) {
+  var sheet = ss.getSheetByName(SUB_SHEET_NAME);
+  if (!sheet && (!adjustmentRows || adjustmentRows.length === 0)) {
+    return 0;
+  }
+  if (!sheet) {
+    sheet = ss.insertSheet(SUB_SHEET_NAME);
+  }
+
+  var headers = [
+    "Tuần",
+    "Ngày bắt đầu",
+    "Tháng",
+    "Loại điều chỉnh",
+    "Thời gian",
+    "Lớp",
+    "Môn",
+    "GV nghỉ / bị trừ",
+    "GV dạy thay / được cộng",
+    "Số tiết",
+    "Lý do / Ghi chú",
+    "Nguồn nhập",
+  ];
+  var numCols = headers.length;
+  var targetWeekLabel = String(week.week_label || "Tuần " + week.week_number).trim();
+
+  var keptRows = [];
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow >= 2 && lastCol >= numCols) {
+    var oldData = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    for (var r = 0; r < oldData.length; r++) {
+      var wLbl = String(oldData[r][0] || "").trim();
+      if (!wLbl) continue;
+      if (wLbl !== targetWeekLabel) {
+        keptRows.push(oldData[r]);
+      }
+    }
+  }
+
+  for (var i = 0; i < adjustmentRows.length; i++) {
+    var a = adjustmentRows[i];
+    keptRows.push([
+      a.week_label || targetWeekLabel,
+      a.monday_date || week.monday_date || "",
+      a.month_label || week.month_label || "",
+      a.type_label || "Dạy thay",
+      a.time_display || "",
+      a.class_name || "",
+      a.subject_name || "",
+      normalizeName(a.absent_teacher || ""),
+      normalizeName(a.sub_teacher || ""),
+      Number(a.periods_count || 1),
+      a.reason || "",
+      a.source_note || "Nhập tay",
+    ]);
+  }
+
+  keptRows.sort(function (a, b) {
+    var wa = extractSimpleWeekNumber(a[0]);
+    var wb = extractSimpleWeekNumber(b[0]);
+    if (wa !== wb) return wa - wb;
+    var cmpT = compareVietnameseStrings(String(a[4]), String(b[4]));
+    if (cmpT !== 0) return cmpT;
+    return compareVietnameseStrings(String(a[7]), String(b[7]));
+  });
+
+  var allRows = [headers].concat(keptRows);
+  sheet.clearContents();
+  sheet.clearNotes();
+  sheet.clearFormats();
+  ensureSheetSize(sheet, allRows.length, numCols);
+  sheet.getRange(1, 1, allRows.length, numCols).setValues(allRows);
+  formatSubstitutionSheet(sheet, allRows.length, numCols);
+  return adjustmentRows.length;
+}
+
+function formatSubstitutionSheet(sheet, totalRows, numCols) {
+  sheet.setFrozenRows(1);
+  sheet.setFrozenColumns(3);
+
+  var fullRange = sheet.getRange(1, 1, totalRows, numCols);
+  fullRange
+    .setFontFamily("Arial")
+    .setFontSize(10)
+    .setVerticalAlignment("middle")
+    .setBorder(true, true, true, true, true, true, COLOR_BORDER, SpreadsheetApp.BorderStyle.SOLID);
+
+  sheet
+    .getRange(1, 1, 1, numCols)
+    .setBackground(COLOR_HEADER_BG)
+    .setFontColor(COLOR_HEADER_FG)
+    .setFontWeight("bold")
+    .setHorizontalAlignment("center")
+    .setWrap(true);
+  sheet.setRowHeight(1, 32);
+
+  if (totalRows > 1) {
+    var bodyRows = totalRows - 1;
+    var bgColors = [];
+    for (var r = 0; r < bodyRows; r++) {
+      var bg = r % 2 === 1 ? COLOR_ZEBRA_BG : "#FFFFFF";
+      bgColors.push(new Array(numCols).fill(bg));
+    }
+    sheet.getRange(2, 1, bodyRows, numCols).setBackgrounds(bgColors);
+    sheet.getRange(2, 1, bodyRows, 3).setHorizontalAlignment("center");
+    sheet.getRange(2, 5, bodyRows, 2).setHorizontalAlignment("center");
+    sheet
+      .getRange(2, 10, bodyRows, 1)
+      .setHorizontalAlignment("right")
+      .setNumberFormat("#,##0")
+      .setFontWeight("bold");
+    sheet.getRange(2, 11, bodyRows, 2).setWrap(true);
+  }
+
+  var widths = [82, 105, 135, 165, 125, 78, 115, 195, 195, 78, 290, 210];
+  for (var i = 0; i < widths.length; i++) {
+    sheet.setColumnWidth(i + 1, widths[i]);
+  }
+}
+
+// ============================================================================
 // 3. SHEET "Chi tiết đối chiếu"
 // ============================================================================
 
@@ -958,6 +1090,11 @@ function reorderSheets(ss) {
   var months = getSortedMonthSheets(ss);
   for (var i = 0; i < months.length; i++) {
     ss.setActiveSheet(months[i].sheet);
+    ss.moveActiveSheet(pos++);
+  }
+  var subSheet = ss.getSheetByName(SUB_SHEET_NAME);
+  if (subSheet) {
+    ss.setActiveSheet(subSheet);
     ss.moveActiveSheet(pos++);
   }
   var audit = ss.getSheetByName(AUDIT_SHEET_NAME);
