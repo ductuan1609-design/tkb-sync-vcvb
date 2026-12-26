@@ -153,6 +153,7 @@ def build_sync_payload(
             "total_tkb": int(t["total_tkb"]),
             "sh_deducted": int(t["sh_deducted"]),
             "actual_taught": int(t["actual_taught"]),
+            "adj_status": str(t.get("adj_status", "none")),
             "cell_note": t["cell_note"],
         }
         for t in aggregated["teachers"]

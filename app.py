@@ -1292,6 +1292,18 @@ def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> No
             continue
         filtered.append(t)
 
+    if totals.get("adjustment_count", 0) > 0:
+        st.markdown(
+            "<div style='display:flex;gap:12px;flex-wrap:wrap;margin:4px 0 8px 0;font-size:13px;'>"
+            "<span><b>Chú giải màu dạy thay:</b></span>"
+            "<span style='background:#D9EAD3;color:#1E6B35;font-weight:700;padding:2px 8px;border-radius:4px;'>+ Cộng giờ (dạy thay / bù)</span>"
+            "<span style='background:#F4CCCC;color:#A61C1C;font-weight:700;padding:2px 8px;border-radius:4px;'>- Trừ giờ (nghỉ / nhờ thay)</span>"
+            "<span style='background:#FCE5CD;color:#B45F06;font-weight:700;padding:2px 8px;border-radius:4px;'>± Vừa cộng vừa trừ</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+    status_by_row = [t.get("adj_status", "none") for t in filtered]
     df_preview = pd.DataFrame(
         [
             {
@@ -1307,8 +1319,23 @@ def _render_preview_and_sync_tab(db: TKBDatabase, active_week: WeekRecord) -> No
             for t in filtered
         ]
     )
+
+    def _style_preview_row(row: pd.Series) -> list[str]:
+        styles = [""] * len(row)
+        st_code = status_by_row[int(row.name)] if int(row.name) < len(status_by_row) else "none"
+        css = {
+            "added": "background-color: #D9EAD3; color: #1E6B35; font-weight: bold;",
+            "deducted": "background-color: #F4CCCC; color: #A61C1C; font-weight: bold;",
+            "mixed": "background-color: #FCE5CD; color: #B45F06; font-weight: bold;",
+        }.get(st_code, "")
+        if css and len(styles) >= 8:
+            styles[6] = css
+            styles[7] = css
+        return styles
+
+    styled_df = df_preview.style.apply(_style_preview_row, axis=1) if not df_preview.empty else df_preview
     st.dataframe(
-        df_preview,
+        styled_df,
         width="stretch",
         hide_index=True,
         height=min(520, max(180, len(filtered) * 35 + 45)),

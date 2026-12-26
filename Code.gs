@@ -32,6 +32,14 @@ const COLOR_DIFF_BG = "#E2EFDA";
 const COLOR_ZEBRA_BG = "#F7F9FC";
 const COLOR_BORDER = "#BFBFBF";
 
+// Bảng 3 màu đánh dấu dạy thay / điều chỉnh giờ trên các ô tuần của sheet tháng
+const COLOR_ADJ_ADD_BG = "#D9EAD3";
+const COLOR_ADJ_ADD_FG = "#1E6B35";
+const COLOR_ADJ_DEDUCT_BG = "#F4CCCC";
+const COLOR_ADJ_DEDUCT_FG = "#A61C1C";
+const COLOR_ADJ_MIXED_BG = "#FCE5CD";
+const COLOR_ADJ_MIXED_FG = "#B45F06";
+
 // ============================================================================
 // HTTP ENTRYPOINTS
 // ============================================================================
@@ -226,6 +234,7 @@ function syncMonthSheet(ss, week, incomingTeachers) {
       var rec = teacherMap[existingNames[en]];
       delete rec.weekValues[matchedOldHeader];
       delete rec.weekNotes[matchedOldHeader];
+      delete rec.weekStatuses[matchedOldHeader];
     }
   } else if (matchedOldHeader === null) {
     weekHeaders.push(targetHeader);
@@ -237,12 +246,13 @@ function syncMonthSheet(ss, week, incomingTeachers) {
   // Cập nhật ghi chú ô tiêu đề cột tuần này
   headerNotes[targetHeader] = week.header_note || "";
 
-  // Đặt lại giá trị và xóa ghi chú cũ của riêng cột tuần đang đồng bộ cho mọi GV hiện có
+  // Đặt lại giá trị, ghi chú và trạng thái màu cũ của riêng cột tuần đang đồng bộ cho mọi GV hiện có
   var allOldNames = Object.keys(teacherMap);
   for (var k = 0; k < allOldNames.length; k++) {
     var oldRec = teacherMap[allOldNames[k]];
     oldRec.weekValues[targetHeader] = 0;
     oldRec.weekNotes[targetHeader] = "";
+    oldRec.weekStatuses[targetHeader] = "none";
   }
 
   // Cập nhật / bổ sung giáo viên từ dữ liệu tuần mới
@@ -256,6 +266,7 @@ function syncMonthSheet(ss, week, incomingTeachers) {
         subjects: item.subjects || "",
         weekValues: {},
         weekNotes: {},
+        weekStatuses: {},
         quota: "",
       };
     } else {
@@ -266,6 +277,7 @@ function syncMonthSheet(ss, week, incomingTeachers) {
     teacherMap[name].weekValues[targetHeader] = actualVal;
     // Giữ nguyên ghi chú ô khi có phát sinh giờ hoặc điều chỉnh dạy thay; trống thì xóa ghi chú
     teacherMap[name].weekNotes[targetHeader] = item.cell_note ? String(item.cell_note) : "";
+    teacherMap[name].weekStatuses[targetHeader] = String(item.adj_status || "none");
   }
 
   // Sắp xếp giáo viên ĐÚNG THEO THỨ TỰ DANH MỤC TKB (VD: 1. Bùi Thị Lan Anh, 2. Bùi Thị Thúy Hà, ...)
@@ -290,15 +302,16 @@ function syncMonthSheet(ss, week, incomingTeachers) {
   var sortedNames = orderedNames.concat(extraNames);
   var numWeeks = weekHeaders.length;
   var totalCols = 3 + numWeeks + 3; // STT, Họ tên, Môn | Tuần... | Tổng tháng, Định mức, Thừa/Thiếu
-  var totalRows = sortedNames.length + 1;
+  var tableRows = sortedNames.length + 1; // Dòng 2 là tiêu đề cột, từ dòng 3 là dữ liệu GV (dòng 1 là chú thích màu cố định)
 
-  // Chuẩn bị mảng giá trị và ghi chú
+  // Chuẩn bị mảng giá trị và ghi chú (bắt đầu ghi từ dòng 2)
   var headers = ["STT", "Họ tên giáo viên", "Môn dạy"]
     .concat(weekHeaders)
     .concat(["Tổng tháng", "Định mức tiết/tháng", "Thừa / Thiếu tiết"]);
 
   var values = [headers];
   var notes = [new Array(totalCols).fill("")];
+  var statusGrid = [];
   for (var w = 0; w < numWeeks; w++) {
     notes[0][3 + w] = headerNotes[weekHeaders[w]] || "";
   }
@@ -312,16 +325,18 @@ function syncMonthSheet(ss, week, incomingTeachers) {
   for (var r = 0; r < sortedNames.length; r++) {
     var tName = sortedNames[r];
     var tRec = teacherMap[tName];
-    var sheetRow = r + 2;
+    var sheetRow = r + 3;
 
     var rowVals = [r + 1, tName, tRec.subjects || ""];
     var rowNotes = ["", "", ""];
+    var rowStatuses = [];
 
     for (var wi = 0; wi < numWeeks; wi++) {
       var wh = weekHeaders[wi];
       var val = tRec.weekValues.hasOwnProperty(wh) ? Number(tRec.weekValues[wh]) : 0;
       rowVals.push(val);
       rowNotes.push(String(tRec.weekNotes[wh] || ""));
+      rowStatuses.push((tRec.weekStatuses && tRec.weekStatuses[wh]) || "none");
     }
 
     var sumFormula =
@@ -349,6 +364,7 @@ function syncMonthSheet(ss, week, incomingTeachers) {
 
     values.push(rowVals);
     notes.push(rowNotes);
+    statusGrid.push(rowStatuses);
   }
 
   // Ghi sạch dữ liệu, ghi chú và định dạng
@@ -356,12 +372,12 @@ function syncMonthSheet(ss, week, incomingTeachers) {
   sheet.clearNotes();
   sheet.clearFormats();
 
-  ensureSheetSize(sheet, totalRows, totalCols);
-  var fullRange = sheet.getRange(1, 1, totalRows, totalCols);
+  ensureSheetSize(sheet, tableRows + 1, Math.max(totalCols, 7));
+  var fullRange = sheet.getRange(2, 1, tableRows, totalCols);
   fullRange.setValues(values);
   fullRange.setNotes(notes);
 
-  formatSummaryOrMonthSheet(sheet, totalRows, totalCols, numWeeks);
+  formatSummaryOrMonthSheet(sheet, tableRows, totalCols, numWeeks, statusGrid, true);
 
   return {
     teacherCount: sortedNames.length,
@@ -402,6 +418,7 @@ function alignOtherMonthSheetsToTkbOrder(ss, currentMonthName, incomingTeachers)
           subjects: item.subjects || "",
           weekValues: {},
           weekNotes: {},
+          weekStatuses: {},
           quota: "",
         };
       } else {
@@ -417,13 +434,14 @@ function alignOtherMonthSheetsToTkbOrder(ss, currentMonthName, incomingTeachers)
 
     var numWeeks = weekHeaders.length;
     var totalCols = 3 + numWeeks + 3;
-    var totalRows = sortedNames.length + 1;
+    var tableRows = sortedNames.length + 1;
     var headers = ["STT", "Họ tên giáo viên", "Môn dạy"]
       .concat(weekHeaders)
       .concat(["Tổng tháng", "Định mức tiết/tháng", "Thừa / Thiếu tiết"]);
 
     var values = [headers];
     var notes = [new Array(totalCols).fill("")];
+    var statusGrid = [];
     for (var w = 0; w < numWeeks; w++) {
       notes[0][3 + w] = headerNotes[weekHeaders[w]] || "";
     }
@@ -436,14 +454,16 @@ function alignOtherMonthSheetsToTkbOrder(ss, currentMonthName, incomingTeachers)
     for (var r = 0; r < sortedNames.length; r++) {
       var tName = sortedNames[r];
       var tRec = teacherMap[tName];
-      var sheetRow = r + 2;
+      var sheetRow = r + 3;
       var rowVals = [r + 1, tName, tRec.subjects || ""];
       var rowNotes = ["", "", ""];
+      var rowStatuses = [];
       for (var wi = 0; wi < numWeeks; wi++) {
         var wh = weekHeaders[wi];
         var val = tRec.weekValues.hasOwnProperty(wh) ? Number(tRec.weekValues[wh]) : 0;
         rowVals.push(val);
         rowNotes.push(String(tRec.weekNotes[wh] || ""));
+        rowStatuses.push((tRec.weekStatuses && tRec.weekStatuses[wh]) || "none");
       }
       var sumFormula =
         "=SUM(" + firstWeekColLetter + sheetRow + ":" + lastWeekColLetter + sheetRow + ")";
@@ -466,17 +486,29 @@ function alignOtherMonthSheetsToTkbOrder(ss, currentMonthName, incomingTeachers)
       rowNotes.push("", "", "");
       values.push(rowVals);
       notes.push(rowNotes);
+      statusGrid.push(rowStatuses);
     }
 
     sheet.clearContents();
     sheet.clearNotes();
     sheet.clearFormats();
-    ensureSheetSize(sheet, totalRows, totalCols);
-    var rng = sheet.getRange(1, 1, totalRows, totalCols);
+    ensureSheetSize(sheet, tableRows + 1, Math.max(totalCols, 7));
+    var rng = sheet.getRange(2, 1, tableRows, totalCols);
     rng.setValues(values);
     rng.setNotes(notes);
-    formatSummaryOrMonthSheet(sheet, totalRows, totalCols, numWeeks);
+    formatSummaryOrMonthSheet(sheet, tableRows, totalCols, numWeeks, statusGrid, true);
   }
+}
+
+function findMonthHeaderRowIndex(rows2d) {
+  if (!rows2d || rows2d.length === 0) return 0;
+  var maxScan = Math.min(rows2d.length, 3);
+  for (var r = 0; r < maxScan; r++) {
+    if (String(rows2d[r][1] || "").trim() === "Họ tên giáo viên") {
+      return r;
+    }
+  }
+  return 0;
 }
 
 function readExistingMonthSheet(sheet) {
@@ -493,7 +525,9 @@ function readExistingMonthSheet(sheet) {
 
   var allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
   var allNotes = sheet.getRange(1, 1, lastRow, lastCol).getNotes();
-  var headerRow = allValues[0];
+  var allBgs = sheet.getRange(1, 1, lastRow, lastCol).getBackgrounds();
+  var headerIdx = findMonthHeaderRowIndex(allValues);
+  var headerRow = allValues[headerIdx];
 
   var weekColIndices = [];
   var quotaColIdx = -1;
@@ -506,27 +540,30 @@ function readExistingMonthSheet(sheet) {
     } else if (c >= 3 && h !== "Tổng tháng" && h !== "Thừa / Thiếu tiết" && WEEK_HEADER_REGEX.test(h)) {
       weekColIndices.push({ colIdx: c, header: h });
       result.weekHeaders.push(h);
-      result.headerNotes[h] = String(allNotes[0][c] || "");
+      result.headerNotes[h] = String(allNotes[headerIdx][c] || "");
     }
   }
 
-  for (var r = 1; r < lastRow; r++) {
+  for (var r = headerIdx + 1; r < lastRow; r++) {
     var name = normalizeName(allValues[r][1]);
     if (!name) continue;
     var subjects = String(allValues[r][2] || "").trim();
     var weekValues = {};
     var weekNotes = {};
+    var weekStatuses = {};
     for (var wi = 0; wi < weekColIndices.length; wi++) {
       var info = weekColIndices[wi];
       var rawV = allValues[r][info.colIdx];
       weekValues[info.header] = rawV === "" || rawV === null ? 0 : Number(rawV) || 0;
       weekNotes[info.header] = String(allNotes[r][info.colIdx] || "");
+      weekStatuses[info.header] = bgHexToAdjStatus(allBgs[r][info.colIdx]);
     }
     var quotaVal = quotaColIdx >= 0 ? allValues[r][quotaColIdx] : "";
     result.teachers[name] = {
       subjects: subjects,
       weekValues: weekValues,
       weekNotes: weekNotes,
+      weekStatuses: weekStatuses,
       quota: quotaVal,
     };
   }
@@ -568,7 +605,11 @@ function rebuildSummarySheet(ss, canonicalOrder) {
     var lastCol = mSheet.getLastColumn();
     if (lastRow < 1 || lastCol < 4) continue;
 
-    var headerRow = mSheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var scanRows = Math.min(lastRow, 3);
+    var topRows = mSheet.getRange(1, 1, scanRows, lastCol).getValues();
+    var hIdx = findMonthHeaderRowIndex(topRows);
+    var headerRow = topRows[hIdx];
+    var dataStartRow = hIdx + 2;
     var totalColIdx = -1;
     for (var c = 0; c < lastCol; c++) {
       if (String(headerRow[c] || "").trim() === "Tổng tháng") {
@@ -583,8 +624,8 @@ function rebuildSummarySheet(ss, canonicalOrder) {
       totalColLetter: colToLetter(totalColIdx),
     });
 
-    if (lastRow >= 2) {
-      var rows = mSheet.getRange(2, 2, lastRow - 1, 2).getValues();
+    if (lastRow >= dataStartRow) {
+      var rows = mSheet.getRange(dataStartRow, 2, lastRow - dataStartRow + 1, 2).getValues();
       for (var r = 0; r < rows.length; r++) {
         var tName = normalizeName(rows[r][0]);
         if (!tName) continue;
@@ -947,11 +988,71 @@ function syncAuditSheet(ss, week, detailRows) {
 // ĐỊNH DẠNG BẢNG & SẮP XẾP TAB
 // ============================================================================
 
-function formatSummaryOrMonthSheet(sheet, totalRows, totalCols, numMiddleCols) {
-  sheet.setFrozenRows(1);
+function formatSummaryOrMonthSheet(sheet, tableRows, totalCols, numMiddleCols, statusGrid, drawTopLegend) {
+  var headerRowNum = drawTopLegend ? 2 : 1;
+  var bodyStartRow = headerRowNum + 1;
+
+  sheet.setFrozenRows(headerRowNum);
   sheet.setFrozenColumns(3);
 
-  var fullRange = sheet.getRange(1, 1, totalRows, totalCols);
+  // Vẽ thanh chú thích 3 màu cố định ở Dòng 1 (đóng băng cùng tiêu đề để luôn nhìn thấy khi cuộn)
+  // Cột A & B cố ý để trống để không ảnh hưởng đọc danh sách giáo viên hay hàm MATCH($B...;$B:$B;0)
+  if (drawTopLegend) {
+    ensureSheetSize(sheet, headerRowNum + tableRows - 1, Math.max(totalCols, 7));
+    sheet
+      .getRange(1, 3, 1, 5)
+      .setValues([
+        [
+          "Chú thích màu:",
+          "+ Cộng giờ (dạy thay / bù)",
+          "- Trừ giờ (nghỉ / nhờ thay)",
+          "± Vừa cộng vừa trừ",
+          "← Di chuột vào ô có màu để xem chi tiết dạy thay",
+        ],
+      ])
+      .setFontFamily("Arial")
+      .setFontSize(9)
+      .setVerticalAlignment("middle");
+    sheet
+      .getRange(1, 3)
+      .setFontWeight("bold")
+      .setFontStyle("italic")
+      .setFontColor("#44546A")
+      .setHorizontalAlignment("right");
+    sheet
+      .getRange(1, 4)
+      .setBackground(COLOR_ADJ_ADD_BG)
+      .setFontColor(COLOR_ADJ_ADD_FG)
+      .setFontWeight("bold")
+      .setHorizontalAlignment("center")
+      .setWrap(true)
+      .setBorder(true, true, true, true, true, true, COLOR_BORDER, SpreadsheetApp.BorderStyle.SOLID);
+    sheet
+      .getRange(1, 5)
+      .setBackground(COLOR_ADJ_DEDUCT_BG)
+      .setFontColor(COLOR_ADJ_DEDUCT_FG)
+      .setFontWeight("bold")
+      .setHorizontalAlignment("center")
+      .setWrap(true)
+      .setBorder(true, true, true, true, true, true, COLOR_BORDER, SpreadsheetApp.BorderStyle.SOLID);
+    sheet
+      .getRange(1, 6)
+      .setBackground(COLOR_ADJ_MIXED_BG)
+      .setFontColor(COLOR_ADJ_MIXED_FG)
+      .setFontWeight("bold")
+      .setHorizontalAlignment("center")
+      .setWrap(true)
+      .setBorder(true, true, true, true, true, true, COLOR_BORDER, SpreadsheetApp.BorderStyle.SOLID);
+    sheet
+      .getRange(1, 7)
+      .setFontStyle("italic")
+      .setFontColor("#595959")
+      .setHorizontalAlignment("left")
+      .setWrap(false);
+    sheet.setRowHeight(1, 30);
+  }
+
+  var fullRange = sheet.getRange(headerRowNum, 1, tableRows, totalCols);
   fullRange
     .setFontFamily("Arial")
     .setFontSize(10)
@@ -959,58 +1060,95 @@ function formatSummaryOrMonthSheet(sheet, totalRows, totalCols, numMiddleCols) {
     .setBorder(true, true, true, true, true, true, COLOR_BORDER, SpreadsheetApp.BorderStyle.SOLID);
 
   // Header row
-  var headerRange = sheet.getRange(1, 1, 1, totalCols);
+  var headerRange = sheet.getRange(headerRowNum, 1, 1, totalCols);
   headerRange
     .setBackground(COLOR_HEADER_BG)
     .setFontColor(COLOR_HEADER_FG)
     .setFontWeight("bold")
     .setHorizontalAlignment("center")
     .setWrap(true);
-  sheet.setRowHeight(1, 34);
+  sheet.setRowHeight(headerRowNum, 34);
 
-  if (totalRows > 1) {
-    var bodyRows = totalRows - 1;
+  if (tableRows > 1) {
+    var bodyRows = tableRows - 1;
 
-    // Tô nền xen kẽ
+    // Tô nền xen kẽ + tô 3 màu trạng thái dạy thay cho các ô tuần (nếu có statusGrid)
     var bgColors = [];
+    var fontColors = [];
+    var fontWeights = [];
     for (var r = 0; r < bodyRows; r++) {
       var rowBg = r % 2 === 1 ? COLOR_ZEBRA_BG : "#FFFFFF";
-      var line = [];
+      var lineBg = [];
+      var lineFg = [];
+      var lineWeight = [];
       for (var c = 0; c < totalCols; c++) {
-        line.push(rowBg);
+        lineBg.push(rowBg);
+        lineFg.push("#111111");
+        lineWeight.push("normal");
+      }
+      if (statusGrid && statusGrid[r]) {
+        for (var m = 0; m < numMiddleCols; m++) {
+          var st = statusGrid[r][m] || "none";
+          if (st === "added") {
+            lineBg[3 + m] = COLOR_ADJ_ADD_BG;
+            lineFg[3 + m] = COLOR_ADJ_ADD_FG;
+            lineWeight[3 + m] = "bold";
+          } else if (st === "deducted") {
+            lineBg[3 + m] = COLOR_ADJ_DEDUCT_BG;
+            lineFg[3 + m] = COLOR_ADJ_DEDUCT_FG;
+            lineWeight[3 + m] = "bold";
+          } else if (st === "mixed") {
+            lineBg[3 + m] = COLOR_ADJ_MIXED_BG;
+            lineFg[3 + m] = COLOR_ADJ_MIXED_FG;
+            lineWeight[3 + m] = "bold";
+          }
+        }
       }
       // Làm nổi bật 3 cột tổng hợp cuối bảng
-      line[totalCols - 3] = COLOR_TOTAL_BG; // Tổng tháng / Tổng cả năm
-      line[totalCols - 2] = COLOR_QUOTA_BG; // Định mức (ô nhập tay)
-      line[totalCols - 1] = COLOR_DIFF_BG;  // Thừa / Thiếu
-      bgColors.push(line);
+      lineBg[totalCols - 3] = COLOR_TOTAL_BG; // Tổng tháng / Tổng cả năm
+      lineBg[totalCols - 2] = COLOR_QUOTA_BG; // Định mức (ô nhập tay)
+      lineBg[totalCols - 1] = COLOR_DIFF_BG;  // Thừa / Thiếu
+      lineWeight[totalCols - 3] = "bold";
+      lineWeight[totalCols - 1] = "bold";
+
+      bgColors.push(lineBg);
+      fontColors.push(lineFg);
+      fontWeights.push(lineWeight);
     }
-    sheet.getRange(2, 1, bodyRows, totalCols).setBackgrounds(bgColors);
+    var bodyRange = sheet.getRange(bodyStartRow, 1, bodyRows, totalCols);
+    bodyRange.setBackgrounds(bgColors);
+    bodyRange.setFontColors(fontColors);
+    bodyRange.setFontWeights(fontWeights);
 
     // Căn lề & định dạng số
-    sheet.getRange(2, 1, bodyRows, 1).setHorizontalAlignment("center");
-    sheet.getRange(2, 2, bodyRows, 2).setHorizontalAlignment("left");
+    sheet.getRange(bodyStartRow, 1, bodyRows, 1).setHorizontalAlignment("center");
+    sheet.getRange(bodyStartRow, 2, bodyRows, 2).setHorizontalAlignment("left");
     if (totalCols >= 4) {
       sheet
-        .getRange(2, 4, bodyRows, totalCols - 3)
+        .getRange(bodyStartRow, 4, bodyRows, totalCols - 3)
         .setHorizontalAlignment("right")
         .setNumberFormat("#,##0");
     }
-    // In đậm cột Tổng và cột Thừa/Thiếu
-    sheet.getRange(2, totalCols - 2, bodyRows, 1).setFontWeight("bold");
-    sheet.getRange(2, totalCols, bodyRows, 1).setFontWeight("bold");
   }
 
   // Chiều rộng cột
   sheet.setColumnWidth(1, 52);  // STT
   sheet.setColumnWidth(2, 210); // Họ tên giáo viên
   sheet.setColumnWidth(3, 145); // Môn dạy
-  for (var m = 0; m < numMiddleCols; m++) {
-    sheet.setColumnWidth(4 + m, 145);
+  for (var mc = 0; mc < numMiddleCols; mc++) {
+    sheet.setColumnWidth(4 + mc, 145);
   }
   sheet.setColumnWidth(totalCols - 2, 120);
   sheet.setColumnWidth(totalCols - 1, 140);
   sheet.setColumnWidth(totalCols, 125);
+}
+
+function bgHexToAdjStatus(hex) {
+  var h = String(hex || "").toLowerCase().trim();
+  if (h === COLOR_ADJ_ADD_BG.toLowerCase()) return "added";
+  if (h === COLOR_ADJ_DEDUCT_BG.toLowerCase()) return "deducted";
+  if (h === COLOR_ADJ_MIXED_BG.toLowerCase()) return "mixed";
+  return "none";
 }
 
 function formatAuditSheet(sheet, totalRows, numCols) {
@@ -1293,10 +1431,23 @@ function fixAllFormulasNow() {
     var lastRow = sh.getLastRow();
     var lastCol = sh.getLastColumn();
     if (lastRow < 2 || lastCol < 6) continue;
+    var scanRows = Math.min(lastRow, 3);
+    var topRows = sh.getRange(1, 1, scanRows, lastCol).getValues();
+    var hIdx = findMonthHeaderRowIndex(topRows);
+    var dataStartRow = hIdx + 2;
+    if (lastRow < dataStartRow) continue;
+    var colB = sh.getRange(dataStartRow, 2, lastRow - dataStartRow + 1, 1).getValues();
+    var teacherRowCount = 0;
+    for (var idxB = 0; idxB < colB.length; idxB++) {
+      if (normalizeName(colB[idxB][0])) {
+        teacherRowCount = idxB + 1;
+      }
+    }
+    if (teacherRowCount < 1) continue;
     var totalColLetter = colToLetter(lastCol - 2);
     var quotaColLetter = colToLetter(lastCol - 1);
     var diffFormulas = [];
-    for (var r = 2; r <= lastRow; r++) {
+    for (var r = dataStartRow; r < dataStartRow + teacherRowCount; r++) {
       diffFormulas.push([
         "=IF(" +
           quotaColLetter +
@@ -1313,7 +1464,7 @@ function fixAllFormulasNow() {
           ")",
       ]);
     }
-    sh.getRange(2, lastCol, lastRow - 1, 1).setFormulas(diffFormulas);
+    sh.getRange(dataStartRow, lastCol, teacherRowCount, 1).setFormulas(diffFormulas);
   }
   rebuildSummarySheet(ss);
   SpreadsheetApp.flush();

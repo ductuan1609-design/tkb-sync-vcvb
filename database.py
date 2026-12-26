@@ -845,6 +845,14 @@ class TKBDatabase:
             adj_added = sum(a.periods_count for a in add_list)
             adj_net = adj_added - adj_deducted
             actual_taught = max(0, base_taught + adj_net)
+            if adj_added > 0 and adj_deducted > 0:
+                adj_status = "mixed"
+            elif adj_added > 0:
+                adj_status = "added"
+            elif adj_deducted > 0:
+                adj_status = "deducted"
+            else:
+                adj_status = "none"
 
             # Phân bổ theo từng file TKB nguồn
             source_breakdown: list[dict] = []
@@ -971,6 +979,7 @@ class TKBDatabase:
                     "adj_deducted": adj_deducted,
                     "adj_added": adj_added,
                     "adj_net": adj_net,
+                    "adj_status": adj_status,
                     "actual_taught": actual_taught,
                     "source_breakdown": source_breakdown,
                     "breakdown_text": "\n".join(breakdown_parts),

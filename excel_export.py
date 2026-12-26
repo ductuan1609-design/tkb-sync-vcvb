@@ -20,6 +20,21 @@ _BOLD_FONT = Font(name="Segoe UI", size=10, bold=True, color="111111")
 _TOTAL_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
 _ZEBRA_FILL = PatternFill(start_color="F7F9FC", end_color="F7F9FC", fill_type="solid")
 
+# Bảng màu đánh dấu dạy thay / điều chỉnh giờ (đồng bộ 100% với Google Trang tính)
+_ADJ_ADD_FILL = PatternFill(start_color="D9EAD3", end_color="D9EAD3", fill_type="solid")
+_ADJ_ADD_FONT = Font(name="Segoe UI", size=10, bold=True, color="1E6B35")
+_ADJ_DEDUCT_FILL = PatternFill(start_color="F4CCCC", end_color="F4CCCC", fill_type="solid")
+_ADJ_DEDUCT_FONT = Font(name="Segoe UI", size=10, bold=True, color="A61C1C")
+_ADJ_MIXED_FILL = PatternFill(start_color="FCE5CD", end_color="FCE5CD", fill_type="solid")
+_ADJ_MIXED_FONT = Font(name="Segoe UI", size=10, bold=True, color="B45F06")
+_LEGEND_LABEL_FONT = Font(name="Segoe UI", size=9, bold=True, italic=True, color="44546A")
+
+_ADJ_STYLE_MAP = {
+    "added": (_ADJ_ADD_FILL, _ADJ_ADD_FONT),
+    "deducted": (_ADJ_DEDUCT_FILL, _ADJ_DEDUCT_FONT),
+    "mixed": (_ADJ_MIXED_FILL, _ADJ_MIXED_FONT),
+}
+
 _THIN_SIDE = Side(style="thin", color="BFBFBF")
 _CELL_BORDER = Border(
     left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE
@@ -58,6 +73,34 @@ def build_weekly_excel_bytes(aggregated: dict) -> bytes:
     ws1["A2"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws1.row_dimensions[2].height = 28
 
+    # Dòng 3: Thanh chú thích màu cố định (đóng băng cùng tiêu đề để luôn nhìn thấy khi cuộn)
+    ws1.row_dimensions[3].height = 24
+    ws1["C3"] = "Chú thích màu:"
+    ws1["C3"].font = _LEGEND_LABEL_FONT
+    ws1["C3"].alignment = Alignment(horizontal="right", vertical="center")
+
+    ws1["D3"] = "+ Cộng giờ (dạy thay / dạy bù)"
+    ws1["D3"].fill = _ADJ_ADD_FILL
+    ws1["D3"].font = _ADJ_ADD_FONT
+    ws1["D3"].border = _CELL_BORDER
+    ws1["D3"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    ws1.merge_cells("E3:F3")
+    ws1["E3"] = "- Trừ giờ (nghỉ / nhờ dạy thay)"
+    ws1["E3"].fill = _ADJ_DEDUCT_FILL
+    ws1["E3"].font = _ADJ_DEDUCT_FONT
+    ws1["E3"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws1["E3"].border = _CELL_BORDER
+    ws1["F3"].border = _CELL_BORDER
+
+    ws1.merge_cells("G3:H3")
+    ws1["G3"] = "± Vừa cộng vừa trừ"
+    ws1["G3"].fill = _ADJ_MIXED_FILL
+    ws1["G3"].font = _ADJ_MIXED_FONT
+    ws1["G3"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws1["G3"].border = _CELL_BORDER
+    ws1["H3"].border = _CELL_BORDER
+
     headers1 = [
         "STT",
         "Họ tên giáo viên",
@@ -93,12 +136,19 @@ def build_weekly_excel_bytes(aggregated: dict) -> bytes:
         line_count = max(1, t["breakdown_text"].count("\n") + 1)
         ws1.row_dimensions[r].height = max(20, line_count * 16 + 4)
 
+        adj_status = t.get("adj_status", "none")
+        adj_style = _ADJ_STYLE_MAP.get(adj_status)
+
         for col_idx, val in enumerate(vals, start=1):
             cell = ws1.cell(row=r, column=col_idx, value=val)
             cell.font = _BOLD_FONT if col_idx == 8 else _BODY_FONT
             cell.border = _CELL_BORDER
             if idx % 2 == 1:
                 cell.fill = _ZEBRA_FILL
+            # Tô màu nổi bật riêng 2 cột 'Điều chỉnh (+/-)' (7) và 'Số tiết thực dạy' (8)
+            if adj_style is not None and col_idx in (7, 8):
+                cell.fill = adj_style[0]
+                cell.font = adj_style[1]
             if col_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             elif col_idx in (5, 6, 7, 8):
