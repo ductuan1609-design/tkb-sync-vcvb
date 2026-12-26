@@ -1378,9 +1378,25 @@ def _render_overview_tab(db: TKBDatabase) -> None:
         return
 
     rows = []
+    has_adj_flags: list[bool] = []
+    weeks_with_adj = 0
+    total_adj_records = 0
+
     for w in weeks:
         agg = db.aggregate_week(w.week_number)
         totals = agg["summary_totals"]
+        adjs = agg.get("adjustments", [])
+        adj_count = len(adjs)
+        adj_periods = sum(a.periods_count for a in adjs)
+        if adj_count > 0:
+            weeks_with_adj += 1
+            total_adj_records += adj_count
+            adj_label = f"🔄 Có ({adj_count} phiếu • {adj_periods} tiết)"
+            has_adj_flags.append(True)
+        else:
+            adj_label = "Không"
+            has_adj_flags.append(False)
+
         files_str = "; ".join(f"[{s.slot_label}] {s.original_filename}" for s in agg["source_slots"])
         rows.append(
             {
@@ -1388,6 +1404,7 @@ def _render_overview_tab(db: TKBDatabase) -> None:
                 "Ngày thứ Hai": w.monday_display,
                 "Sheet tháng": w.month_label,
                 "Số mảnh nguồn": totals["source_count"],
+                "Dạy thay / Điều chỉnh": adj_label,
                 "Số GV": totals["teacher_count"],
                 "Tổng tiết TKB": totals["total_tkb"],
                 "SH trừ": totals["total_sh"],
@@ -1395,7 +1412,32 @@ def _render_overview_tab(db: TKBDatabase) -> None:
                 "Các file .TKB nguồn": files_str or "(Trống)",
             }
         )
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+    c_m1, c_m2, c_m3 = st.columns(3)
+    c_m1.metric("Tổng số tuần đã lưu", len(weeks))
+    c_m2.metric("Tuần có dạy thay / điều chỉnh", weeks_with_adj)
+    c_m3.metric("Tổng số phiếu dạy thay", total_adj_records)
+
+    df_overview = pd.DataFrame(rows)
+
+    def _style_overview_row(row: pd.Series) -> list[str]:
+        has_adj = has_adj_flags[int(row.name)]
+        styles = []
+        for col in row.index:
+            if col == "Dạy thay / Điều chỉnh":
+                if has_adj:
+                    styles.append("background-color: #FCE5CD; color: #B45F06; font-weight: 700;")
+                else:
+                    styles.append("color: #777777;")
+            else:
+                styles.append("")
+        return styles
+
+    st.dataframe(
+        df_overview.style.apply(_style_overview_row, axis=1),
+        width="stretch",
+        hide_index=True,
+    )
 
     st.markdown("#### Xóa một tuần khỏi dữ liệu cục bộ")
     c1, c2 = st.columns([3, 1])
